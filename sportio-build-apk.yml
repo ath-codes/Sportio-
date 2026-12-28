@@ -1,0 +1,79 @@
+name: Build APK from source zip
+
+# Upload any source .zip (any filename) to the repo root and this builds it.
+# If several zips exist, the most recently committed one wins.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history, to find the newest zip)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the most recently uploaded zip and unpack it
+        run: |
+          set -euo pipefail
+          ZIP=""
+          BEST=0
+          while IFS= read -r -d '' f; do
+            T=$(git log -1 --format=%ct -- "$f")
+            if [ "${T:-0}" -ge "$BEST" ]; then BEST=$T; ZIP="$f"; fi
+          done < <(find . -maxdepth 2 -name '*.zip' -print0)
+          if [ -z "$ZIP" ]; then
+            echo "::error::No .zip file found in the repository. Upload a source zip first."
+            exit 1
+          fi
+          echo "Building from: $ZIP"
+          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+          rm -rf app-src && mkdir app-src
+          unzip -q "$ZIP" -d app-src
+          # Tolerate a nested top folder: the project root is wherever gradlew lives.
+          ROOT=$(find app-src -maxdepth 3 -name gradlew -printf '%h\n' | head -n1)
+          if [ -z "$ROOT" ]; then
+            echo "::error::No gradlew inside $ZIP — is this the Android source zip?"
+            exit 1
+          fi
+          echo "Project root: $ROOT"
+          echo "SRC_DIR=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build phone APK (standard flavor, debug)
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleStandardDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sportio-mobile-apk
+          path: ${{ env.SRC_DIR }}/app/build/outputs/apk/standard/debug/*.apk
+          if-no-files-found: error
