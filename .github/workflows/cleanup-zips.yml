@@ -1,0 +1,113 @@
+name: Cleanup older zips
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '*.zip'
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: cleanup-zips
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Remove older root zips, keep newest
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ "${#zips[@]}" -le 1 ]; then
+            echo "Zero or one root zip; nothing to do."
+            exit 0
+          fi
+          KEEP=""
+          LATEST=0
+          for f in "${zips[@]}"; do
+            ts=$(git log -1 --format=%ct -- "$f")
+            if [ -z "$ts" ]; then
+              echo "Could not determine commit time for $f; aborting without deleting anything." >&2
+              exit 1
+            fi
+            if [ "$ts" -ge "$LATEST" ]; then
+              LATEST="$ts"
+              KEEP="$f"
+            fi
+          done
+          if [ -z "$KEEP" ] || [ ! -f "$KEEP" ]; then
+            echo "Could not determine newest root zip; aborting without deleting anything." >&2
+            exit 1
+          fi
+          echo "Keeping newest root zip: $KEEP"
+          for f in "${zips[@]}"; do
+            if [ "$f" != "$KEEP" ]; then
+              git rm -- "$f"
+            fi
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Remove older source zips, keep latest [skip ci]"
+          git push origin HEAD:main
+      - name: Remove old APK artifacts, keep latest successful build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" --jq '.artifacts[] | select(.expired == false) | [(.id | tostring), (.workflow_run.id | tostring), .name] | @tsv' > artifacts.tsv
+          if [ ! -s artifacts.tsv ]; then
+            echo "Artifact cleanup: no unexpired artifacts found; nothing deleted." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api --paginate "repos/$REPO/actions/runs?per_page=100" --jq '.workflow_runs[] | [(.id | tostring), .path, .status, (.conclusion // ""), .created_at] | @tsv' > runs.tsv
+          python3 - <<'PY'
+          import csv
+          artifacts = []
+          with open('artifacts.tsv') as f:
+              for row in csv.reader(f, delimiter='\t'):
+                  if len(row) >= 2:
+                      artifacts.append((row[0], row[1]))
+          runs = {}
+          order = []
+          with open('runs.tsv') as f:
+              for row in csv.reader(f, delimiter='\t'):
+                  if len(row) >= 5 and row[0] not in runs:
+                      runs[row[0]] = row
+                      order.append(row)
+          artifact_run_ids = {rid for _, rid in artifacts}
+          keep_run = None
+          for r in order:
+              if r[1] == '.github/workflows/cleanup-zips.yml':
+                  continue
+              if r[2] == 'completed' and r[3] == 'success' and r[0] in artifact_run_ids:
+                  keep_run = r[0]
+                  break
+          delete = []
+          kept = 0
+          for aid, rid in artifacts:
+              status = runs[rid][2] if rid in runs else 'completed'
+              if keep_run is None or rid == keep_run or status != 'completed':
+                  kept += 1
+              else:
+                  delete.append(aid)
+          with open('delete_artifacts.txt', 'w') as out:
+              out.write('\n'.join(delete) + ('\n' if delete else ''))
+          with open('artifact_counts.txt', 'w') as out:
+              out.write(f"{kept} {len(delete)} {keep_run or 'none'}\n")
+          PY
+          read KEPT DELETED KEEP_RUN < artifact_counts.txt
+          echo "Artifact cleanup: keeping $KEPT artifact(s) (latest successful non-cleanup run: $KEEP_RUN; in-progress runs preserved), deleting $DELETED old artifact(s)." | tee -a "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            echo "Deleting artifact $id"
+            gh api -X DELETE "repos/$REPO/actions/artifacts/$id"
+          done < delete_artifacts.txt
+          echo "Artifact cleanup complete: kept $KEPT, deleted $DELETED." | tee -a "$GITHUB_STEP_SUMMARY"
